@@ -139,5 +139,136 @@
     ],
     "mode": "llm-judge(v3)",
     "summary": "译文准确传达了原文关于理论、方法及应用创新的核查点，语言通顺自然，无漏译或误译，仅风格上略带口语色彩，整体质量优秀。"
+  },
+  {
+    "time": "2026-12-18 23:35:45",
+    "src": "The patient was diagnosed with myocardial infarction.\n",
+    "tgt": "患者被诊断出心脏问题。",
+    "glossary": {},
+    "ref": null,
+    "score": 35.0,
+    "dimensions": [
+      {
+        "dimension": "准确性",
+        "score": 2,
+        "weight": 40,
+        "notes": [
+          "严重误译：原文 'myocardial infarction' 为明确的病理诊断 '心肌梗死'，译文泛化为 '心脏问题'，丢失了关键医学信息，导致临床意义完全改变"
+        ]
+      },
+      {
+        "dimension": "流畅度",
+        "score": 8,
+        "weight": 10,
+        "notes": [
+          "无明显错误，中文表达通顺"
+        ]
+      },
+      {
+        "dimension": "术语一致性",
+        "score": 1,
+        "weight": 25,
+        "notes": [
+          "术语错误：未使用标准医学术语 '心肌梗死'，使用了非专业且模糊的口语化表述 '心脏问题'"
+        ]
+      },
+      {
+        "dimension": "语法正确",
+        "score": 9,
+        "weight": 15,
+        "notes": [
+          "无明显错误，句法结构正确"
+        ]
+      },
+      {
+        "dimension": "风格得体",
+        "score": 3,
+        "weight": 10,
+        "notes": [
+          "风格不当：医学文书要求严谨精准，'心脏问题' 过于随意且缺乏专业性，不符合医药领域规范"
+        ]
+      }
+    ],
+    "mode": "llm",
+    "summary": "关键错误在于将特异性诊断 '心肌梗死' 误译为模糊的 '心脏问题'，严重违反医学翻译精准性原则，导致临床信息丢失。",
+    "domain_key": "medical",
+    "domain_name": "医药/医学"
+  },
+  {
+    "time": "2026-12-18 23:38:23",
+    "src": "The patient was diagnosed with myocardial infarction.\n",
+    "tgt": "患者被诊断出心脏问题。",
+    "glossary": {},
+    "ref": null,
+    "score": 0.0,
+    "dimensions": [
+      {
+        "dimension": "解析失败",
+        "score": 0,
+        "weight": 0,
+        "notes": [
+          "大模型返回格式异常，请重试",
+          "{\n \"dimensions\":[\n  {\"dimension\":\"准确性\",\"score\":2,\"weight\":20,\"notes\":[\"严重误译/信息丢失：原文 'myocardial infarction'（心肌梗死）是具体的危重病症，译文泛化为 '心脏问题'，丢失了核心医学事实，导致语义严重偏差。\"]},\n  {\"dimension\":\"流畅度\",\"score\":8,\"weight\":2"
+        ]
+      }
+    ],
+    "mode": "llm",
+    "summary": "LLM 返回内容无法解析为 JSON，建议重新评估",
+    "domain_key": "literature",
+    "domain_name": "文学"
+  },
+  {
+    "time": "2026-12-18 23:38:55",
+    "src": "The patient was diagnosed with myocardial infarction.\n",
+    "tgt": "患者被确诊为心肌梗死。",
+    "glossary": {},
+    "ref": null,
+    "score": 100.0,
+    "dimensions": [
+      {
+        "dimension": "准确性",
+        "score": 10,
+        "weight": 40,
+        "notes": [
+          "无明显错误"
+        ]
+      },
+      {
+        "dimension": "流畅度",
+        "score": 10,
+        "weight": 10,
+        "notes": [
+          "无明显错误"
+        ]
+      },
+      {
+        "dimension": "术语一致性",
+        "score": 10,
+        "weight": 25,
+        "notes": [
+          "无明显错误"
+        ]
+      },
+      {
+        "dimension": "语法正确",
+        "score": 10,
+        "weight": 15,
+        "notes": [
+          "无明显错误"
+        ]
+      },
+      {
+        "dimension": "风格得体",
+        "score": 10,
+        "weight": 10,
+        "notes": [
+          "无明显错误"
+        ]
+      }
+    ],
+    "mode": "llm",
+    "summary": "译文准确、专业且流畅，医学术语“心肌梗死”使用规范，完全符合医学领域翻译标准。",
+    "domain_key": "medical",
+    "domain_name": "医药/医学"
   }
 ]

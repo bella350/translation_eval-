@@ -1,9 +1,13 @@
 import sys
-import json
 from pathlib import Path
-from datetime import datetime
 
+# ★★★ 必须放在所有 core.* 导入之前 ★★★
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import json
+from datetime import datetime
+from core.judge_v2 import llm_judge_v2
+from core.domains import DOMAINS
 
 import streamlit as st
 import plotly.graph_objects as go
@@ -39,6 +43,36 @@ def save_history(hist):
     )
 # =============================================
 
+def _score_color(sc):
+    try:
+        sc = float(sc)
+    except Exception:
+        return "⚪"
+    if sc >= 8:
+        return "🟢"
+    if sc >= 6:
+        return "🟠"
+    return "🔴"
+
+_ERR_KEYS = ("错", "误", "漏", "反", "缺", "不准", "不当", "生硬", "混淆", "丢失", "偏离")
+
+def _render_dims(dims):
+    for dim in dims:
+        sc = dim.get("score", 0)
+        wt = dim.get("weight", 0)
+        st.markdown(f"{_score_color(sc)} **{dim['dimension']}**　`{sc}/{wt}`")
+        notes = dim.get("notes", []) or []
+        if not notes:
+            st.markdown("　　- 无说明")
+        for note in notes:
+            if any(k in str(note) for k in _ERR_KEYS):
+                st.markdown(
+                    f"　　⚠️ <span style='color:#d93025'>{note}</span>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(f"　　- {note}")
+
 st.set_page_config(page_title="翻译评估工具", layout="wide")
 st.sidebar.title("导航")
 
@@ -58,8 +92,8 @@ if "history" not in st.session_state:
 if tab == "上传与评估":
     st.header("上传与评估")
 
-    # 回填：有数据就读取，读完立即删除，避免反复跳回
     prefill = st.session_state.pop("prefill", None)
+    _pre_domain = prefill.get("domain_key", "tech") if prefill else "tech"
 
     src = st.text_area(
         "原文",
@@ -84,15 +118,34 @@ if tab == "上传与评估":
         height=100,
         key="glossary_input",
     )
+
+    st.markdown("### 📂 评估领域")
+    domain_key = st.selectbox(
+        "专业领域（影响评分权重与评判侧重）",
+        options=list(DOMAINS.keys()),
+        format_func=lambda x: DOMAINS[x]["name"],
+        index=list(DOMAINS.keys()).index(_pre_domain) if _pre_domain in DOMAINS else 0,
+        help="科技/医药重术语准确，文学/艺术重风格意境，经济/生物介于两者之间",
+        key="domain_select",
+    )
+    _dw = DOMAINS[domain_key]["weights"]
+    st.caption(
+        f"📐 当前权重：准确性 {_dw['准确性']}% ｜ 流畅度 {_dw['流畅度']}% ｜ "
+        f"术语 {_dw['术语一致性']}% ｜ 语法 {_dw['语法正确']}% ｜ 风格 {_dw['风格得体']}%"
+    )
+    with st.expander("ℹ️ 本领域评判说明", expanded=False):
+        st.write(f"**侧重点**：{DOMAINS[domain_key]['focus']}")
+        st.write(f"**典型错误**：{', '.join(DOMAINS[domain_key]['red_flags'])}")
+        st.write(f"**参考示例**：{DOMAINS[domain_key]['example_bad']}")
+
     ref = st.text_area(
         "参考译文（可选，用于 BLEU/chrF 对比）",
         value=prefill["ref"] if prefill else st.session_state.get("ref_input", ""),
         height=120,
-        placeholder="留空则仅做现有5维评估；填写后展示参考对齐指标",
+        placeholder="留空则仅做5维评估；填写后额外展示 BLEU/chrF 参考指标",
         key="ref_input",
     )
 
-    # 解析术语表
     glossary = {}
     if glossary_raw.strip():
         for line in glossary_raw.strip().split("\n"):
@@ -104,62 +157,106 @@ if tab == "上传与评估":
                     glossary[s] = t
 
     if st.button("评估", key="eval_btn"):
-        # ★ 加载提示（防首次调用 5~15 秒误判"没反应"）
-        with st.spinner("⏳ 正在调用通义千问评估中，首次约 5~15 秒，请稍候…"):
-            result = evaluate(src, tgt, glossary=glossary, ref=ref if ref.strip() else None)
-
-        # ★ 模式标识 + 总评摘要
-        mode = result.get("mode", "")
-        if "llm" in mode:
-            st.success(f"✅ 综合评分：{result['final_score']:.1f} ｜ 评判模式：LLM 大模型评分（通义千问）")
-            if result.get("summary"):
-                st.info("📋 总评：" + result["summary"])
+        if not src.strip() or not tgt.strip():
+            st.warning("请先填写原文和译文")
         else:
-            st.warning(f"⚠️ 综合评分：{result['final_score']:.1f} ｜ 评判模式：规则兜底（LLM 未响应/超时）")
+            with st.spinner(f"⏳ 正在按「{DOMAINS[domain_key]['name']}」领域评估，约 5~15 秒…"):
+                result = llm_judge_v2(
+                    src, tgt,
+                    glossary=glossary,
+                    ref=ref.strip() if ref.strip() else None,
+                    domain_key=domain_key,
+                )
+                if ref.strip():
+                    try:
+                        base = evaluate(src, tgt, glossary=glossary, ref=ref.strip())
+                        for d in base.get("dimensions", []):
+                            if "BLEU" in d.get("dimension", "") or "参考对齐" in d.get("dimension", ""):
+                                result["dimensions"].append(d)
+                    except Exception:
+                        pass
 
-        # 维度明细（原样保留，展开显示）
-        with st.expander("维度明细", expanded=True):
-            for dim in result["dimensions"]:
-                st.write(f"**{dim['dimension']}** ({dim['score']}/{dim['weight']})")
-                for note in dim.get("notes", []):
-                    st.write(f"- {note}")
+            mode = result.get("mode", "llm")
+            _dname = result.get("domain", DOMAINS[domain_key]["name"])
+            if "llm" in mode:
+                st.success(
+                    f"✅ 综合评分：{result['final_score']:.1f} ｜ "
+                    f"领域：{_dname} ｜ 评判模式：LLM 大模型评分（通义千问）"
+                )
+                if result.get("summary"):
+                    st.info("📋 总评：" + result["summary"])
+            else:
+                st.warning(f"⚠️ 综合评分：{result['final_score']:.1f} ｜ 评判模式：规则兜底")
 
-        st.session_state["score"] = float(result["final_score"])
-        st.session_state["eval_details"] = result["dimensions"]
+            with st.expander("维度明细", expanded=True):
+                _render_dims(result["dimensions"])
 
-        # 写入历史（持久化）
-        st.session_state["history"].append({
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "src": src,
-            "tgt": tgt,
-            "glossary": glossary,
-            "ref": ref if ref.strip() else None,
-            "score": float(result["final_score"]),
-            "dimensions": result["dimensions"],
-            "mode": mode,
-            "summary": result.get("summary", ""),
-        })
-        st.session_state["history"] = st.session_state["history"][-50:]
-        save_history(st.session_state["history"])
-        st.success(f"已记录到历史（共 {len(st.session_state['history'])} 条）")
+            st.session_state["score"] = float(result["final_score"])
+            st.session_state["eval_details"] = result["dimensions"]
+            st.session_state["eval_domain"] = domain_key
+
+            st.session_state["history"].append({
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "src": src,
+                "tgt": tgt,
+                "glossary": glossary,
+                "ref": ref.strip() if ref.strip() else None,
+                "score": float(result["final_score"]),
+                "dimensions": result["dimensions"],
+                "mode": mode,
+                "summary": result.get("summary", ""),
+                "domain_key": domain_key,
+                "domain_name": _dname,
+            })
+            st.session_state["history"] = st.session_state["history"][-50:]
+            save_history(st.session_state["history"])
+            st.success(f"已记录到历史（共 {len(st.session_state['history'])} 条）")
 
 # ============== 页面 2：图表 ==============
 elif tab == "图表":
     st.header("评分维度雷达图")
+
+    _dk = st.session_state.get("eval_domain", "tech")
+    dk = st.selectbox(
+        "雷达图量程按领域权重",
+        options=list(DOMAINS.keys()),
+        format_func=lambda x: DOMAINS[x]["name"],
+        index=list(DOMAINS.keys()).index(_dk) if _dk in DOMAINS else 0,
+        key="radar_domain",
+    )
+    _w = DOMAINS[dk]["weights"]
+
     if "eval_details" in st.session_state:
-        dims = [d for d in st.session_state["eval_details"] if d["weight"] > 0]
-        vals = [d["score"] for d in dims]
+        dims = [d for d in st.session_state["eval_details"] if d.get("weight", 0) > 0]
+        vals = [d.get("score", 0) for d in dims]
         theta = [d["dimension"] for d in dims]
+
         fig = go.Figure(data=go.Scatterpolar(
             r=vals + vals[:1],
             theta=theta + theta[:1],
             fill="toself",
+            name="得分",
+        ))
+        max_w = max(_w.values()) if _w else 10
+        fig.add_trace(go.Scatterpolar(
+            r=[_w.get(t, 0) for t in theta] + [_w.get(theta[0], 0)],
+            theta=theta + theta[:1],
+            mode="lines",
+            line=dict(dash="dot", color="gray"),
+            name="领域权重上限",
         ))
         fig.update_layout(
-            polar=dict(radialaxis=dict(range=[0, max(d["weight"] for d in dims)])),
-            showlegend=False,
+            polar=dict(radialaxis=dict(range=[0, max(max_w, max(vals) if vals else 10)])),
+            showlegend=True,
+            title=f"领域：{DOMAINS[dk]['name']}",
         )
         st.plotly_chart(fig, use_container_width=True)
+        st.caption("📐 点线为当前领域各维度权重上限，实心为实际得分")
+        st.dataframe(
+            [{"维度": d["dimension"], "得分": d.get("score", 0),
+              "权重": d.get("weight", 0)} for d in dims],
+            use_container_width=True,
+        )
     else:
         st.info("请先在「上传与评估」页面完成评估")
 
@@ -169,12 +266,14 @@ elif tab == "导出":
     if st.button("生成 docx"):
         d = Document()
         d.add_heading("翻译评估结果", 0)
+        _dk = st.session_state.get("eval_domain", "tech")
+        d.add_paragraph(f"评估领域：{DOMAINS.get(_dk, {}).get('name', _dk)}")
         d.add_paragraph(f"综合评分：{st.session_state.get('score', '未评估')}")
         if "eval_details" in st.session_state:
             d.add_heading("维度明细", level=1)
             for dim in st.session_state["eval_details"]:
-                d.add_paragraph(f"{dim['dimension']}：{dim['score']}/{dim['weight']}")
-                for note in dim.get("notes", []):
+                d.add_paragraph(f"{dim['dimension']}：{dim.get('score')}/{dim.get('weight')}")
+                for note in dim.get("notes", []) or []:
                     d.add_paragraph(f"  - {note}", style="List Bullet")
         d.save("result.docx")
         st.success("已生成 result.docx（在命令执行目录下）")
@@ -196,13 +295,13 @@ else:
     if not hist:
         st.info("暂无评估记录，先去「上传与评估」跑一次")
     else:
-        # 概览表格
         rows = []
         for i, h in enumerate(hist):
             rows.append({
                 "#": i,
                 "时间": h["time"],
                 "得分": f"{h['score']:.1f}",
+                "领域": h.get("domain_name", "—"),
                 "模式": h.get("mode", "未知"),
                 "原文(截断)": (h.get("src") or "")[:40].replace("\n", " "),
                 "译文(截断)": (h.get("tgt") or "")[:40].replace("\n", " "),
@@ -210,25 +309,26 @@ else:
         st.dataframe(rows, use_container_width=True)
         st.divider()
 
-        # 单条详情 + 回填按钮
         for i, h in enumerate(reversed(hist)):
             real_idx = len(hist) - 1 - i
-            with st.expander(f"#{real_idx}  {h['time']}  |  得分 {h['score']:.1f}  |  {h.get('mode', '')}"):
-
-                # ★ 回填按钮
+            with st.expander(
+                f"#{real_idx}  {h['time']}  |  得分 {h['score']:.1f}  | "
+                f"{h.get('domain_name', '')}  |  {h.get('mode', '')}"
+            ):
                 if st.button("⬇ 回填到评估页并重测", key=f"prefill_{real_idx}"):
                     st.session_state["prefill"] = {
                         "src": h.get("src", ""),
                         "tgt": h.get("tgt", ""),
                         "glossary": h.get("glossary", {}),
                         "ref": h.get("ref", "") or "",
+                        "domain_key": h.get("domain_key", "tech"),
                     }
                     st.session_state["_switch_tab"] = "上传与评估"
                     st.experimental_rerun()
 
                 if h.get("summary"):
                     st.info("📋 " + h["summary"])
-
+                st.write(f"**领域**：{h.get('domain_name', '—')}")
                 st.write("**原文**")
                 st.text_area("", h.get("src", ""), height=80, key=f"h_src_{real_idx}")
                 st.write("**译文**")
@@ -237,14 +337,9 @@ else:
                     st.write("**术语表**")
                     st.code("\n".join(f"{k} → {v}" for k, v in h["glossary"].items()))
                 st.write("**维度明细**")
-                for dim in h["dimensions"]:
-                    st.write(f"- **{dim['dimension']}** ({dim['score']}/{dim['weight']})")
-                    for note in dim.get("notes", []):
-                        st.write(f"  - {note}")
-
+                _render_dims(h["dimensions"])
             st.divider()
 
-        # 对比两条
         st.subheader("对比两条记录")
         opts = {f"#{i}  {hist[i]['time']}  得分{hist[i]['score']:.1f}": i
                 for i in range(len(hist))}
@@ -257,12 +352,12 @@ else:
 
             cc1, cc2 = st.columns(2)
             with cc1:
-                st.markdown(f"**A #{ia}**｜{ha['time']}｜得分 **{ha['score']:.1f}**")
+                st.markdown(f"**A #{ia}**｜{ha['time']}｜得分 **{ha['score']:.1f}**｜{ha.get('domain_name','')}")
                 st.text_area("译文 A", ha.get("tgt", ""), height=140, key="cmp_a")
                 if ha.get("ref"):
                     st.caption(f"参考译文 A：{ha['ref'][:60]}")
             with cc2:
-                st.markdown(f"**B #{ib}**｜{hb['time']}｜得分 **{hb['score']:.1f}**")
+                st.markdown(f"**B #{ib}**｜{hb['time']}｜得分 **{hb['score']:.1f}**｜{hb.get('domain_name','')}")
                 st.text_area("译文 B", hb.get("tgt", ""), height=140, key="cmp_b")
                 if hb.get("ref"):
                     st.caption(f"参考译文 B：{hb['ref'][:60]}")
@@ -272,8 +367,8 @@ else:
             db = {d["dimension"]: d for d in hb["dimensions"]}
             all_keys = list(dict.fromkeys(list(da.keys()) + list(db.keys())))
             for k in all_keys:
-                sa = da[k]["score"] if k in da else 0
-                sb = db[k]["score"] if k in db else 0
+                sa = da[k].get("score", 0) if k in da else 0
+                sb = db[k].get("score", 0) if k in db else 0
                 diff = sa - sb
                 if diff > 0:
                     tag = f"🟢 A 高 {diff}"
@@ -283,10 +378,9 @@ else:
                     tag = "⚪ 持平"
                 st.write(f"- {k}：A={sa}  B={sb}　**{tag}**")
 
-            # 若有参考译文，额外对比 BLEU/chrF
             for name, rec in (("A", ha), ("B", hb)):
                 for d in rec["dimensions"]:
-                    if d["dimension"] == "参考对齐(BLEU/chrF)":
+                    if "BLEU" in d.get("dimension", "") or "参考对齐" in d.get("dimension", ""):
                         bleu = d.get("bleu")
                         chrf = d.get("chrf")
                         if bleu is not None:
