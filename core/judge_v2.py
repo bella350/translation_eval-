@@ -49,7 +49,9 @@ SYS = """你是严格的翻译质量评审专家，熟悉 WMT/MQM，精通中英
 - ★ 必须输出完整 JSON 后结束，不要中途截断
 - ★ notes 禁止引用原文句子，只用短语概括（如"误译：на одной ступени→同一侧"）
 - ★ 若某维度无错误，notes 严格写 ["无明显错误"]，不要展开
-- ★ 文学领域 notes 必须≤25字/条，最多2条，禁止引用书名号内长句"""
+- ★ 文学领域 notes 必须≤25字/条，最多2条，禁止引用书名号内长句
+- ★ 评分用 0.5 粒度，不要只给整数；按错误密度给分（错1处≈6.5，错2处≈5.5，错3处+≈4.5）
+- ★ 多篇评估时必须体现相对差异，不要默认 6 分"""
 
 
 def _user(src, tgt, glossary, ref, domain_key="tech"):
@@ -71,7 +73,7 @@ def _user(src, tgt, glossary, ref, domain_key="tech"):
 术语表：
 {g}
 {r}
-请对以下5个维度分别评分（0-10分），权重已按该领域调整：
+请对以下5个维度分别评分（0-10分，可用0.5粒度），权重已按该领域调整：
 
 返回JSON格式（notes 每条≤50字，最多3条；summary≤60字）：
 {{
@@ -180,7 +182,8 @@ def _clamp_dim_score(score, notes):
     txt = " ".join(notes or [])
     if s <= 1 and ("无明显错误" in txt or "无错误" in txt):
         s = 4.0
-    return int(round(s))
+    # 保留 0.5 粒度：四舍五入到最近的 0.5
+    return round(s * 2) / 2
 
 
 _DIM_ALIAS = (
@@ -207,7 +210,7 @@ def _call_llm(messages, max_tokens):
     try:
         return client.chat.completions.create(
             model=MODEL,
-            temperature=0,
+            temperature=0.3,
             max_tokens=max_tokens,
             messages=messages,
             extra_body={"enable_thinking": False},
@@ -219,14 +222,14 @@ def _call_llm(messages, max_tokens):
     try:
         return client.chat.completions.create(
             model=MODEL,
-            temperature=0,
+            temperature=0.3,
             max_tokens=max_tokens,
             messages=messages,
         )
     except TypeError:
         return client.chat.completions.create(
             model=MODEL,
-            temperature=0,
+            temperature=0.3,
             messages=messages,
         )
 
