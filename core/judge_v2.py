@@ -12,7 +12,6 @@ load_dotenv()
 try:
     import streamlit as st
     _K = st.secrets.get("DASHSCOPE_API_KEY", "") or os.getenv("DASHSCOPE_API_KEY", "")
-    # 模型名保留你实际在用的 qwen3.7-plus
     _M = st.secrets.get("DASHSCOPE_MODEL", "") or os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
 except Exception:
     _K = os.getenv("DASHSCOPE_API_KEY", "")
@@ -49,7 +48,8 @@ SYS = """你是严格的翻译质量评审专家，熟悉 WMT/MQM，精通中英
 - JSON 内不要出现尾逗号，不要写注释，不要出现界面标签词（如"中文报告""英语→中文"）
 - ★ 必须输出完整 JSON 后结束，不要中途截断
 - ★ notes 禁止引用原文句子，只用短语概括（如"误译：на одной ступени→同一侧"）
-- ★ 若某维度无错误，notes 严格写 ["无明显错误"]，不要展开"""
+- ★ 若某维度无错误，notes 严格写 ["无明显错误"]，不要展开
+- ★ 文学领域 notes 必须≤25字/条，最多2条，禁止引用书名号内长句"""
 
 
 def _user(src, tgt, glossary, ref, domain_key="tech"):
@@ -261,6 +261,27 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
                  "content": "上次输出被截断或不合法。请只输出完整 JSON，notes 每条≤30字、每维度最多2条，summary≤40字。"},
             ]
 
+    # ★ 文学领域专属：前3次仍失败时，用"极简模式"再试1次（压notes到≤20字）
+    if (not data or "dimensions" not in data) and domain_key == "literature":
+        w = domain["weights"]
+        slim_msgs = [
+            {"role": "system", "content": "只输出严格JSON，无任何多余文字。"},
+            {"role": "user", "content": f"""原文：{src[:1500]}
+译文：{tgt[:1500]}
+领域：文学
+返回JSON（notes每条≤20字，最多2条，summary≤30字）：
+{{"dimensions":[{{"dimension":"准确性","score":6,"weight":{w['准确性']},"notes":["无明显错误"]}},{{"dimension":"流畅度","score":6,"weight":{w['流畅度']},"notes":["无明显错误"]}},{{"dimension":"术语一致性","score":6,"weight":{w['术语一致性']},"notes":["无明显错误"]}},{{"dimension":"语法正确","score":6,"weight":{w['语法正确']},"notes":["无明显错误"]}},{{"dimension":"风格得体","score":6,"weight":{w['风格得体']},"notes":["无明显错误"]}}],"summary":"简评"}}"""}
+        ]
+        try:
+            r2 = _call_llm(slim_msgs, 1200)
+            c2 = r2.choices[0].message.content
+            d2 = _parse_json(c2)
+            if d2 and "dimensions" in d2:
+                data, content = d2, c2
+        except Exception:
+            pass
+
+    # 彻底兜底：解析失败不崩页面
     if not data or "dimensions" not in data:
         return {
             "final_score": 0.0,
@@ -276,6 +297,7 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
             "llm_raw": content,
         }
 
+    # 校验兜底：分数 0-10、notes 非空、★维度名标准化
     clean_dims = []
     for d in data["dimensions"]:
         if not isinstance(d, dict):
@@ -306,6 +328,7 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
     got = sum(d["score"] * d["weight"] for d in clean_dims)
     final = round(got / total * 10, 1) if total else 0.0
 
+    # ★ 总分保险：不让极端值出现（0 分 / 100 分）
     if 0 < final < 2:
         final = 2.0
     if 98 < final < 100:
