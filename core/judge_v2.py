@@ -8,10 +8,11 @@ from core.domains import get_domain
 
 load_dotenv()
 
-# 密钥：云端 Secrets 优先，取不到回落本地 .env（本地行为完全不变）
+# 密钥：云端 Secrets 优先，取不到回落本地 .env
 try:
     import streamlit as st
     _K = st.secrets.get("DASHSCOPE_API_KEY", "") or os.getenv("DASHSCOPE_API_KEY", "")
+    # 模型名保留你实际在用的 qwen3.7-plus
     _M = st.secrets.get("DASHSCOPE_MODEL", "") or os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
 except Exception:
     _K = os.getenv("DASHSCOPE_API_KEY", "")
@@ -22,6 +23,7 @@ client = OpenAI(
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
 )
 MODEL = _M
+
 SYS = """你是严格的翻译质量评审专家，熟悉 WMT/MQM，精通中英、中俄互译。
 重点查：漏译/增译/误译/否定反了/数量错；俄语格、体、数、性、语序；术语语境变形；流畅与风格。
 
@@ -45,7 +47,9 @@ SYS = """你是严格的翻译质量评审专家，熟悉 WMT/MQM，精通中英
 - ★ notes 最多 3 条，每条不超过 50 字，只点明问题，不要长篇分析、不要引用大段原文
 - ★ summary 不超过 60 字，只指出最关键的 1-2 个问题
 - JSON 内不要出现尾逗号，不要写注释，不要出现界面标签词（如"中文报告""英语→中文"）
-- ★ 必须输出完整 JSON 后结束，不要中途截断"""
+- ★ 必须输出完整 JSON 后结束，不要中途截断
+- ★ notes 禁止引用原文句子，只用短语概括（如"误译：на одной ступени→同一侧"）
+- ★ 若某维度无错误，notes 严格写 ["无明显错误"]，不要展开"""
 
 
 def _user(src, tgt, glossary, ref, domain_key="tech"):
@@ -88,15 +92,13 @@ def _clean_json(s):
     if s.startswith("```"):
         s = re.sub(r"^```(?:json)?\s*", "", s)
         s = re.sub(r"\s*```$", "", s)
-    s = re.sub(r"//.*?(?=[\r\n])", "", s)      # 去单行注释
-    s = re.sub(r",\s*([}\]])", r"\1", s)       # ★ 去尾逗号 ,] ,}
+    s = re.sub(r"//.*?(?=[\r\n])", "", s)
+    s = re.sub(r",\s*([}\]])", r"\1", s)
     return s.strip()
 
 
 def _repair_truncated(s):
-    """★ 新增：修复被 max_tokens 截断的 JSON（括号栈平衡）
-    能救「维度对象已完整写完、但外层没闭合」的情况；
-    若字符串引号本身未闭合（notes 写一半），结构不可逆，返回 None。"""
+    """修复被 max_tokens 截断的 JSON（括号栈平衡）"""
     if not s:
         return None
     t = _clean_json(s)
@@ -108,10 +110,10 @@ def _repair_truncated(s):
     except Exception:
         pass
 
-    stack = []          # 存 '{' / '['
+    stack = []
     in_str = False
     esc = False
-    last_good = -1      # 最后一个维度对象结束的位置
+    last_good = -1
     for i, ch in enumerate(t):
         if esc:
             esc = False
@@ -131,9 +133,9 @@ def _repair_truncated(s):
             if stack:
                 stack.pop()
             if not stack:
-                return t[:i + 1]        # 外层已闭合
+                return t[:i + 1]
             if ch == "}" and stack and stack[-1] == "[":
-                last_good = i           # 维度对象完整结束
+                last_good = i
     if last_good <= 0:
         return None
     head = t[:last_good + 1].rstrip().rstrip(",")
@@ -157,7 +159,7 @@ def _parse_json(content):
     m2 = re.search(r"\{.*\}", content, re.S)
     if m2:
         candidates.append(m2.group(0))
-    rep = _repair_truncated(content)        # ★ 截断修复候选
+    rep = _repair_truncated(content)
     if rep:
         candidates.append(rep)
 
@@ -169,7 +171,6 @@ def _parse_json(content):
     return None
 
 
-# ★ 防极端兜底：单维度分数收敛到合理区间，避免 0 分/10 分把总分拖死
 def _clamp_dim_score(score, notes):
     try:
         s = float(score)
@@ -182,8 +183,6 @@ def _clamp_dim_score(score, notes):
     return int(round(s))
 
 
-# ★ 维度名标准化：LLM 偶尔把"准确性"写成"准确性评分"/"Accuracy"/漏写，
-#   统一成规范名，与 ui/app.py 的 _norm_dim_name 构成双保险，彻底根治 KeyError
 _DIM_ALIAS = (
     ("准确", "准确性"),
     ("流畅", "流畅度"),
@@ -204,7 +203,7 @@ def _norm_dim_name(d):
 
 
 def _call_llm(messages, max_tokens):
-    """★ 新增：调用模型，兼容 SDK 差异（extra_body / max_tokens 不被接受时逐级回落）"""
+    """调用模型，兼容 SDK 差异逐级回落"""
     try:
         return client.chat.completions.create(
             model=MODEL,
@@ -241,10 +240,10 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
         {"role": "user", "content": _user(src, tgt, glossary, ref, domain_key)}
     ]
 
-    # ★ 重试机制：首次被截断/格式异常时，追加"缩短输出"提醒再试一次
+    # 重试：三次机会逐步收紧（4000→2500→1500），科技长文本更稳
     data = None
     content = None
-    for attempt, tok in enumerate((3000, 2000)):
+    for attempt, tok in enumerate((4000, 2500, 1500)):
         try:
             resp = _call_llm(messages, tok)
             content = resp.choices[0].message.content
@@ -262,7 +261,6 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
                  "content": "上次输出被截断或不合法。请只输出完整 JSON，notes 每条≤30字、每维度最多2条，summary≤40字。"},
             ]
 
-    # 彻底兜底：解析失败不崩页面
     if not data or "dimensions" not in data:
         return {
             "final_score": 0.0,
@@ -278,7 +276,6 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
             "llm_raw": content,
         }
 
-    # 校验兜底：分数 0-10、notes 非空、★维度名标准化
     clean_dims = []
     for d in data["dimensions"]:
         if not isinstance(d, dict):
@@ -309,7 +306,6 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
     got = sum(d["score"] * d["weight"] for d in clean_dims)
     final = round(got / total * 10, 1) if total else 0.0
 
-    # ★ 总分保险：不让极端值出现（0 分 / 100 分）
     if 0 < final < 2:
         final = 2.0
     if 98 < final < 100:
