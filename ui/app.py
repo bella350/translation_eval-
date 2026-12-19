@@ -56,11 +56,38 @@ def _score_color(sc):
 
 _ERR_KEYS = ("错", "误", "漏", "反", "缺", "不准", "不当", "生硬", "混淆", "丢失", "偏离")
 
+# ★ 新增：维度名标准化，防止 LLM 改写/漏写键名导致 KeyError
+_DIM_ALIAS = (
+    ("准确", "准确性"),
+    ("流畅", "流畅度"),
+    ("术语", "术语一致性"),
+    ("语法", "语法正确"),
+    ("风格", "风格得体"),
+)
+
+def _norm_dim_name(dim):
+    """从维度 dict 里安全取出规范维度名"""
+    if not isinstance(dim, dict):
+        return str(dim) if dim else "未命名维度"
+    raw = dim.get("dimension") or dim.get("维度") or dim.get("name") or ""
+    raw = str(raw).strip()
+    for k, v in _DIM_ALIAS:
+        if k in raw:
+            return v
+    return raw or "未命名维度"
+
+def _safe_num(v, default=0):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
 def _render_dims(dims):
-    for dim in dims:
-        sc = dim.get("score", 0)
-        wt = dim.get("weight", 0)
-        st.markdown(f"{_score_color(sc)} **{dim['dimension']}**　`{sc}/{wt}`")
+    for dim in (dims or []):
+        name = _norm_dim_name(dim)                     # ★ 改：不再硬取 dim['dimension']
+        sc = _safe_num(dim.get("score", 0))            # ★ 改：转 float 兜底
+        wt = _safe_num(dim.get("weight", 0))           # ★ 改：转 float 兜底
+        st.markdown(f"{_score_color(sc)} **{name}**　`{sc:.0f}/{wt:.0%}`")
         notes = dim.get("notes", []) or []
         if not notes:
             st.markdown("　　- 无说明")
@@ -171,7 +198,8 @@ if tab == "上传与评估":
                     try:
                         base = evaluate(src, tgt, glossary=glossary, ref=ref.strip())
                         for d in base.get("dimensions", []):
-                            if "BLEU" in d.get("dimension", "") or "参考对齐" in d.get("dimension", ""):
+                            _dn = _norm_dim_name(d)     # ★ 改：统一标准化
+                            if "BLEU" in _dn or "参考对齐" in _dn:
                                 result["dimensions"].append(d)
                     except Exception:
                         pass
@@ -227,36 +255,38 @@ elif tab == "图表":
     _w = DOMAINS[dk]["weights"]
 
     if "eval_details" in st.session_state:
-        dims = [d for d in st.session_state["eval_details"] if d.get("weight", 0) > 0]
-        vals = [d.get("score", 0) for d in dims]
-        theta = [d["dimension"] for d in dims]
-
-        fig = go.Figure(data=go.Scatterpolar(
-            r=vals + vals[:1],
-            theta=theta + theta[:1],
-            fill="toself",
-            name="得分",
-        ))
-        max_w = max(_w.values()) if _w else 10
-        fig.add_trace(go.Scatterpolar(
-            r=[_w.get(t, 0) for t in theta] + [_w.get(theta[0], 0)],
-            theta=theta + theta[:1],
-            mode="lines",
-            line=dict(dash="dot", color="gray"),
-            name="领域权重上限",
-        ))
-        fig.update_layout(
-            polar=dict(radialaxis=dict(range=[0, max(max_w, max(vals) if vals else 10)])),
-            showlegend=True,
-            title=f"领域：{DOMAINS[dk]['name']}",
-        )
-        st.plotly_chart(fig, use_container_width=True)
-        st.caption("📐 点线为当前领域各维度权重上限，实心为实际得分")
-        st.dataframe(
-            [{"维度": d["dimension"], "得分": d.get("score", 0),
-              "权重": d.get("weight", 0)} for d in dims],
-            use_container_width=True,
-        )
+        dims = [d for d in st.session_state["eval_details"] if _safe_num(d.get("weight", 0)) > 0]
+        vals = [_safe_num(d.get("score", 0)) for d in dims]
+        theta = [_norm_dim_name(d) for d in dims]        # ★ 改：不再硬取 d["dimension"]
+        if not theta:
+            st.info("暂无可展示的维度数据")
+        else:
+            fig = go.Figure(data=go.Scatterpolar(
+                r=vals + vals[:1],
+                theta=theta + theta[:1],
+                fill="toself",
+                name="得分",
+            ))
+            max_w = max(_w.values()) if _w else 10
+            fig.add_trace(go.Scatterpolar(
+                r=[_w.get(t, 0) for t in theta] + [_w.get(theta[0], 0)],
+                theta=theta + theta[:1],
+                mode="lines",
+                line=dict(dash="dot", color="gray"),
+                name="领域权重上限",
+            ))
+            fig.update_layout(
+                polar=dict(radialaxis=dict(range=[0, max(max_w, max(vals) if vals else 10)])),
+                showlegend=True,
+                title=f"领域：{DOMAINS[dk]['name']}",
+            )
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("📐 点线为当前领域各维度权重上限，实心为实际得分")
+            st.dataframe(
+                [{"维度": _norm_dim_name(d), "得分": _safe_num(d.get("score", 0)),
+                  "权重": _safe_num(d.get("weight", 0))} for d in dims],
+                use_container_width=True,
+            )
     else:
         st.info("请先在「上传与评估」页面完成评估")
 
@@ -272,7 +302,7 @@ elif tab == "导出":
         if "eval_details" in st.session_state:
             d.add_heading("维度明细", level=1)
             for dim in st.session_state["eval_details"]:
-                d.add_paragraph(f"{dim['dimension']}：{dim.get('score')}/{dim.get('weight')}")
+                d.add_paragraph(f"{_norm_dim_name(dim)}：{dim.get('score')}/{dim.get('weight')}")
                 for note in dim.get("notes", []) or []:
                     d.add_paragraph(f"  - {note}", style="List Bullet")
         d.save("result.docx")
@@ -363,25 +393,29 @@ else:
                     st.caption(f"参考译文 B：{hb['ref'][:60]}")
 
             st.markdown("**维度差异**")
-            da = {d["dimension"]: d for d in ha["dimensions"]}
-            db = {d["dimension"]: d for d in hb["dimensions"]}
+            da = {_norm_dim_name(d): d for d in ha["dimensions"]}     # ★ 改
+            db = {_norm_dim_name(d): d for d in hb["dimensions"]}     # ★ 改
             all_keys = list(dict.fromkeys(list(da.keys()) + list(db.keys())))
             for k in all_keys:
-                sa = da[k].get("score", 0) if k in da else 0
-                sb = db[k].get("score", 0) if k in db else 0
+                sa = _safe_num(da[k].get("score", 0)) if k in da else 0
+                sb = _safe_num(db[k].get("score", 0)) if k in db else 0
                 diff = sa - sb
                 if diff > 0:
-                    tag = f"🟢 A 高 {diff}"
+                    tag = f"🟢 A 高 {diff:.0f}"
                 elif diff < 0:
-                    tag = f"🔴 B 高 {abs(diff)}"
+                    tag = f"🔴 B 高 {abs(diff):.0f}"
                 else:
                     tag = "⚪ 持平"
-                st.write(f"- {k}：A={sa}  B={sb}　**{tag}**")
+                st.write(f"- {k}：A={sa:.0f}  B={sb:.0f}　**{tag}**")
 
             for name, rec in (("A", ha), ("B", hb)):
                 for d in rec["dimensions"]:
-                    if "BLEU" in d.get("dimension", "") or "参考对齐" in d.get("dimension", ""):
+                    _dn = _norm_dim_name(d)                          # ★ 改
+                    if "BLEU" in _dn or "参考对齐" in _dn:
                         bleu = d.get("bleu")
                         chrf = d.get("chrf")
                         if bleu is not None:
-                            st.caption(f"{name} 的参考指标：BLEU={bleu:.2f}  chrF={chrf:.2f}")
+                            try:
+                                st.caption(f"{name} 的参考指标：BLEU={float(bleu):.2f}  chrF={float(chrf):.2f}")
+                            except Exception:
+                                pass
