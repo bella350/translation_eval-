@@ -8,27 +8,20 @@ from core.domains import get_domain
 
 load_dotenv()
 
-# ===== 密钥/模型读取：Streamlit云端Secrets > 本地.env =====
+# 密钥：云端 Secrets 优先，取不到回落本地 .env（本地行为完全不变）
 try:
     import streamlit as st
-    _api_key = st.secrets.get("DASHSCOPE_API_KEY", "") or os.getenv("DASHSCOPE_API_KEY", "")
-    _model = st.secrets.get("DASHSCOPE_MODEL", "") or os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
+    _K = st.secrets.get("DASHSCOPE_API_KEY", "") or os.getenv("DASHSCOPE_API_KEY", "")
+    _M = st.secrets.get("DASHSCOPE_MODEL", "") or os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
 except Exception:
-    _api_key = os.getenv("DASHSCOPE_API_KEY", "")
-    _model = os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
-
-if not _api_key:
-    raise RuntimeError(
-        "未检测到 API 密钥。云端请在 Secrets 配置 DASHSCOPE_API_KEY；本地请在 .env 中配置。"
-    )
+    _K = os.getenv("DASHSCOPE_API_KEY", "")
+    _M = os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
 
 client = OpenAI(
-    api_key=_api_key,
+    api_key=_K,
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
 )
-MODEL = _model
-
-
+MODEL = _M
 SYS = """你是严格的翻译质量评审专家，熟悉 WMT/MQM，精通中英、中俄互译。
 重点查：漏译/增译/误译/否定反了/数量错；俄语格、体、数、性、语序；术语语境变形；流畅与风格。
 
@@ -190,6 +183,7 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
     final = round(got / total * 10, 1) if total else 0.0
 
     # ★ 总分保险：不让极端值出现（0 分 / 100 分）
+    # 除非综合确实极差，否则不落在 0；除非确实完美，否则不给满分
     if 0 < final < 2:
         final = 2.0
     if 98 < final < 100:
