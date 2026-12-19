@@ -39,8 +39,13 @@ SYS = """你是严格的翻译质量评审专家，熟悉 WMT/MQM，精通中英
 - 3-4分：较差，多处错误，部分影响理解
 - 0-2分：极差，大量严重错误，难以理解
 
-只输出严格 JSON，不要散文。每个维度必须列出具体错误作为 notes（没有错误也要写"无明显错误"）。
-JSON 内不要出现尾逗号，不要写注释，不要出现界面标签词（如"中文报告""英语→中文"）。"""
+输出要求（重要，必须遵守）：
+- 只输出严格 JSON，不要散文，不要任何 JSON 之外的文字
+- 每个维度必须列出具体错误作为 notes（没有错误也要写"无明显错误"）
+- ★ notes 最多 3 条，每条不超过 50 字，只点明问题，不要长篇分析、不要引用大段原文
+- ★ summary 不超过 60 字，只指出最关键的 1-2 个问题
+- JSON 内不要出现尾逗号，不要写注释，不要出现界面标签词（如"中文报告""英语→中文"）
+- ★ 必须输出完整 JSON 后结束，不要中途截断"""
 
 
 def _user(src, tgt, glossary, ref, domain_key="tech"):
@@ -64,7 +69,7 @@ def _user(src, tgt, glossary, ref, domain_key="tech"):
 {r}
 请对以下5个维度分别评分（0-10分），权重已按该领域调整：
 
-返回JSON格式：
+返回JSON格式（notes 每条≤50字，最多3条；summary≤60字）：
 {{
  "dimensions":[
   {{"dimension":"准确性","score":0,"weight":{w['准确性']},"notes":["具体错误1"]}},
@@ -73,7 +78,7 @@ def _user(src, tgt, glossary, ref, domain_key="tech"):
   {{"dimension":"语法正确","score":0,"weight":{w['语法正确']},"notes":["具体错误1"]}},
   {{"dimension":"风格得体","score":0,"weight":{w['风格得体']},"notes":["具体错误1"]}}
  ],
- "summary":"一句话总评，必须指出最关键的1-2个问题"
+ "summary":"一句话总评，≤60字，指出最关键的1-2个问题"
 }}"""
 
 
@@ -88,8 +93,61 @@ def _clean_json(s):
     return s.strip()
 
 
+def _repair_truncated(s):
+    """★ 新增：修复被 max_tokens 截断的 JSON（括号栈平衡）
+    能救「维度对象已完整写完、但外层没闭合」的情况；
+    若字符串引号本身未闭合（notes 写一半），结构不可逆，返回 None。"""
+    if not s:
+        return None
+    t = _clean_json(s)
+    if '"dimensions"' not in t:
+        return None
+    try:
+        json.loads(t)
+        return t
+    except Exception:
+        pass
+
+    stack = []          # 存 '{' / '['
+    in_str = False
+    esc = False
+    last_good = -1      # 最后一个维度对象结束的位置
+    for i, ch in enumerate(t):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\":
+            if in_str:
+                esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            if not stack:
+                return t[:i + 1]        # 外层已闭合
+            if ch == "}" and stack and stack[-1] == "[":
+                last_good = i           # 维度对象完整结束
+    if last_good <= 0:
+        return None
+    head = t[:last_good + 1].rstrip().rstrip(",")
+    tail = "".join("}" if b == "{" else "]" for b in reversed(stack))
+    fixed = head + tail
+    try:
+        json.loads(fixed)
+        return fixed
+    except Exception:
+        return None
+
+
 def _parse_json(content):
-    """多级兜底解析 LLM 返回的 JSON"""
+    """多级兜底解析 LLM 返回的 JSON（含截断修复）"""
     if not content:
         return None
     candidates = [content]
@@ -99,6 +157,9 @@ def _parse_json(content):
     m2 = re.search(r"\{.*\}", content, re.S)
     if m2:
         candidates.append(m2.group(0))
+    rep = _repair_truncated(content)        # ★ 截断修复候选
+    if rep:
+        candidates.append(rep)
 
     for cand in candidates:
         try:
@@ -115,42 +176,91 @@ def _clamp_dim_score(score, notes):
     except Exception:
         return 0
     s = max(0, min(10, s))
-    # notes 里提到"无明显错误"却给了极低分 → 至少提到 4 分（防止模型自相矛盾）
     txt = " ".join(notes or [])
     if s <= 1 and ("无明显错误" in txt or "无错误" in txt):
         s = 4.0
     return int(round(s))
 
 
-def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
-    domain = get_domain(domain_key)
+# ★ 维度名标准化：LLM 偶尔把"准确性"写成"准确性评分"/"Accuracy"/漏写，
+#   统一成规范名，与 ui/app.py 的 _norm_dim_name 构成双保险，彻底根治 KeyError
+_DIM_ALIAS = (
+    ("准确", "准确性"),
+    ("流畅", "流畅度"),
+    ("术语", "术语一致性"),
+    ("语法", "语法正确"),
+    ("风格", "风格得体"),
+)
 
-    # qwen3 系列部分部署默认带 thinking，关掉能明显提速并避免 JSON 被思考内容污染
+
+def _norm_dim_name(d):
+    if not isinstance(d, dict):
+        return str(d) if d else "未命名维度"
+    raw = str(d.get("dimension") or d.get("维度") or d.get("name") or "").strip()
+    for k, v in _DIM_ALIAS:
+        if k in raw:
+            return v
+    return raw or "未命名维度"
+
+
+def _call_llm(messages, max_tokens):
+    """★ 新增：调用模型，兼容 SDK 差异（extra_body / max_tokens 不被接受时逐级回落）"""
     try:
-        resp = client.chat.completions.create(
+        return client.chat.completions.create(
             model=MODEL,
             temperature=0,
-            messages=[
-                {"role": "system",
-                 "content": SYS + f"\n\n当前评估领域：{domain['name']}。{domain['focus']}"},
-                {"role": "user", "content": _user(src, tgt, glossary, ref, domain_key)}
-            ],
+            max_tokens=max_tokens,
+            messages=messages,
             extra_body={"enable_thinking": False},
         )
     except TypeError:
-        # 某些 SDK 版本不接受 extra_body
-        resp = client.chat.completions.create(
+        pass
+    except Exception:
+        pass
+    try:
+        return client.chat.completions.create(
             model=MODEL,
             temperature=0,
-            messages=[
-                {"role": "system",
-                 "content": SYS + f"\n\n当前评估领域：{domain['name']}。{domain['focus']}"},
-                {"role": "user", "content": _user(src, tgt, glossary, ref, domain_key)}
-            ],
+            max_tokens=max_tokens,
+            messages=messages,
+        )
+    except TypeError:
+        return client.chat.completions.create(
+            model=MODEL,
+            temperature=0,
+            messages=messages,
         )
 
-    content = resp.choices[0].message.content
-    data = _parse_json(content)
+
+def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
+    domain = get_domain(domain_key)
+
+    messages = [
+        {"role": "system",
+         "content": SYS + f"\n\n当前评估领域：{domain['name']}。{domain['focus']}"},
+        {"role": "user", "content": _user(src, tgt, glossary, ref, domain_key)}
+    ]
+
+    # ★ 重试机制：首次被截断/格式异常时，追加"缩短输出"提醒再试一次
+    data = None
+    content = None
+    for attempt, tok in enumerate((3000, 2000)):
+        try:
+            resp = _call_llm(messages, tok)
+            content = resp.choices[0].message.content
+        except Exception:
+            content = None
+        if not content:
+            continue
+        data = _parse_json(content)
+        if data and "dimensions" in data and data["dimensions"]:
+            break
+        if attempt == 0:
+            messages = messages + [
+                {"role": "assistant", "content": (content or "")[:1500]},
+                {"role": "user",
+                 "content": "上次输出被截断或不合法。请只输出完整 JSON，notes 每条≤30字、每维度最多2条，summary≤40字。"},
+            ]
 
     # 彻底兜底：解析失败不崩页面
     if not data or "dimensions" not in data:
@@ -168,22 +278,38 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
             "llm_raw": content,
         }
 
-    # 校验兜底：分数 0-10，notes 非空
+    # 校验兜底：分数 0-10、notes 非空、★维度名标准化
+    clean_dims = []
     for d in data["dimensions"]:
-        d["score"] = _clamp_dim_score(d.get("score"), d.get("notes"))
+        if not isinstance(d, dict):
+            continue
+        name = _norm_dim_name(d)
+        sc = _clamp_dim_score(d.get("score"), d.get("notes"))
         try:
-            d["weight"] = float(d.get("weight", 0))
+            wt = float(d.get("weight", 0))
         except Exception:
-            d["weight"] = 0.0
-        if not d.get("notes"):
-            d["notes"] = ["无明显错误"]
+            wt = 0.0
+        notes = [str(n) for n in (d.get("notes") or []) if str(n).strip()][:3]
+        if not notes:
+            notes = ["无明显错误"]
+        clean_dims.append({"dimension": name, "score": sc, "weight": wt, "notes": notes})
 
-    total = sum(d["weight"] for d in data["dimensions"])
-    got = sum(d["score"] * d["weight"] for d in data["dimensions"])
+    if not clean_dims:
+        return {
+            "final_score": 0.0,
+            "dimensions": [{"dimension": "解析失败", "score": 0, "weight": 0,
+                            "notes": ["大模型返回格式异常，请重试"]}],
+            "summary": "LLM 返回内容无法解析为 JSON，建议重新评估",
+            "domain": domain["name"],
+            "mode": "llm",
+            "llm_raw": content,
+        }
+
+    total = sum(d["weight"] for d in clean_dims)
+    got = sum(d["score"] * d["weight"] for d in clean_dims)
     final = round(got / total * 10, 1) if total else 0.0
 
     # ★ 总分保险：不让极端值出现（0 分 / 100 分）
-    # 除非综合确实极差，否则不落在 0；除非确实完美，否则不给满分
     if 0 < final < 2:
         final = 2.0
     if 98 < final < 100:
@@ -191,8 +317,8 @@ def llm_judge_v2(src, tgt, glossary=None, ref=None, domain_key="tech"):
 
     return {
         "final_score": final,
-        "dimensions": data["dimensions"],
-        "summary": data.get("summary", ""),
+        "dimensions": clean_dims,
+        "summary": str(data.get("summary", ""))[:80],
         "domain": domain["name"],
         "mode": "llm",
         "llm_raw": content,
